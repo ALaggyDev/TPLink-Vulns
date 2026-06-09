@@ -1,0 +1,129 @@
+#!/bin/sh /etc/rc.common
+
+START=50
+STOP=50
+
+PROG=/usr/sbin/dropbear
+NAME=dropbear
+PIDCOUNT=0
+PIDDIR=/var/run
+EXTRA_COMMANDS="killclients"
+EXTRA_HELP="	killclients Kill ${NAME} processes except servers and yourself"
+
+build_args()
+{
+    local cfg="$1"
+
+    config_get_bool enable "$cfg" enable 1
+    [ "$enable" -eq 0 ] && return 1
+
+    config_get_bool PasswordAuth "$cfg" PasswordAuth 1
+    config_get_bool GatewayPorts "$cfg" GatewayPorts 0
+    config_get_bool RootPasswordAuth "$cfg" RootPasswordAuth 1
+    config_get_bool RootLogin "$cfg" RootLogin 1
+
+    config_get rsakeyfile "$cfg" rsakeyfile
+    config_get BannerFile "$cfg" BannerFile
+    config_get Port "$cfg" Port 22
+    config_get IdleTimeout "$cfg" IdleTimeout 0
+    config_get SSHKeepAlive "$cfg" SSHKeepAlive 300
+    config_get MaxAuthTries "$cfg" MaxAuthTries 3
+
+    PIDCOUNT=$((PIDCOUNT + 1))
+    PIDFILE="$PIDDIR/${NAME}.${PIDCOUNT}.pid"
+
+    ARGS="-P $PIDFILE"
+
+    [ "$PasswordAuth" -eq 0 ] && ARGS="$ARGS -s"
+    [ "$GatewayPorts" -eq 1 ] && ARGS="$ARGS -a"
+    [ "$RootPasswordAuth" -eq 0 ] && ARGS="$ARGS -g"
+    [ "$RootLogin" -eq 0 ] && ARGS="$ARGS -w"
+
+    [ -n "$rsakeyfile" ] && ARGS="$ARGS -r $rsakeyfile"
+    [ -n "$BannerFile" ] && ARGS="$ARGS -b $BannerFile"
+
+    for p in $Port; do
+        ARGS="$ARGS -p $p"
+    done
+
+    [ "$IdleTimeout" -ne 0 ] && ARGS="$ARGS -I $IdleTimeout"
+    [ "$SSHKeepAlive" -ne 0 ] && ARGS="$ARGS -K $SSHKeepAlive"
+    [ "$MaxAuthTries" -ne 0 ] && ARGS="$ARGS -T $MaxAuthTries"
+
+    return 0
+}
+
+dropbear_instance()
+{
+    local cfg="$1"
+
+    build_args "$cfg" || return
+
+    echo "Starting $NAME instance ($PIDFILE)"
+
+    start-stop-daemon -S -b \
+        -x "$PROG" \
+        -p "$PIDFILE" \
+        -- $ARGS
+}
+
+keygen()
+{
+	for keytype in rsa; do
+		# check for keys
+		key=dropbear/dropbear_${keytype}_host_key
+		[ -f /tmp/$key -o -s /etc/$key ] || {
+			# generate missing keys
+			mkdir -p /tmp/dropbear
+			[ -x /usr/bin/dropbearkey ] && {
+				/usr/bin/dropbearkey -t $keytype -f /tmp/$key 2>&- >&- && exec /etc/rc.common "$initscript" start
+			} &
+		exit 0
+		}
+	done
+
+	lock /tmp/.switch2jffs
+	mkdir -p /etc/dropbear
+	mv /tmp/dropbear/dropbear_* /etc/dropbear/
+	lock -u /tmp/.switch2jffs
+	chown root /etc/dropbear
+	chmod 0700 /etc/dropbear
+}
+
+start()
+{
+    [ -s /etc/dropbear/dropbear_rsa_host_key ] || keygen
+
+    config_load "${NAME}"
+    config_foreach dropbear_instance dropbear
+}
+
+stop()
+{
+    echo "Stopping $NAME..."
+
+    for pidfile in $PIDDIR/${NAME}.*.pid; do
+        [ -f "$pidfile" ] || continue
+        start-stop-daemon -K -p "$pidfile"
+        rm -f "$pidfile"
+    done
+}
+
+restart()
+{
+    stop
+    sleep 1
+    start
+}
+
+killclients()
+{
+    local pid
+
+    echo "Killing client sessions..."
+
+    for pid in $(pidof "$NAME"); do
+        grep -F -q -e "$PROG" /proc/$pid/cmdline || continue
+        kill -9 "$pid"
+    done
+}
